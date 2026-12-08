@@ -1,0 +1,15 @@
+{
+  "title": "Code for: Handgrip strength asymmetry and mortality in older adults: the role of measurement error and threshold choice",
+  "upload_type": "software",
+  "description": "Python and R code that reproduces all analyses of the article: survey-weighted Cox models of handgrip strength asymmetry and all-cause and cardiovascular mortality in adults aged 60 years or older (NHANES 2011-2014 with linked mortality to 2019), trial-to-trial reliability of the asymmetry ratio, misclassification simulations, restricted cubic splines and sensitivity analyses. Data are not included; all input files are public NCHS files listed in the README.",
+  "creators": [
+    {
+      "name": "Ölmez, Cengiz",
+      "affiliation": "Ordu University, Faculty of Sport Sciences, Department of Physical Education and Sports Teaching",
+      "orcid": "0000-0001-8584-6272"
+    }
+  ],
+  "license": "MIT",
+  "keywords": ["hand strength", "asymmetry", "measurement error", "mortality", "NHANES", "survey-weighted Cox regression"],
+  "access_right": "open"
+}
