@@ -123,14 +123,3 @@ def wquantile(x, p, w):
     o = np.argsort(x)
     cw = np.cumsum(w[o]) / w.sum()
     return float(x[o][np.searchsorted(cw, p)])
-
-
-def evalue_rare(hr):
-    """E-value for a rare outcome (HR approximates RR)."""
-    return hr + np.sqrt(hr * (hr - 1)) if hr > 1 else 1.0
-
-
-def evalue_common(hr):
-    """E-value for a common outcome (VanderWeele and Ding 2017 HR conversion)."""
-    rr = (1 - 0.5 ** np.sqrt(hr)) / (1 - 0.5 ** np.sqrt(1 / hr))
-    return rr + np.sqrt(rr * (rr - 1)) if rr > 1 else 1.0

@@ -1,7 +1,11 @@
-"""Handgrip strength asymmetry, measurement error and mortality in older adults (NHANES 2011-2014).
+"""Handgrip strength asymmetry, overall grip strength and mortality in older adults (NHANES 2011-2014).
 
 Usage:  python code/run_analysis.py --data data --out results
 Reproduces every number, table and the spline curves reported in the article.
+
+Primary exposure: absolute log ratio of right- to left-hand maximal strength, |log(R/L)|,
+per 0.1 log units (equal to the log of the stronger/weaker ratio). Overall strength:
+mean of the two hands' log maximal strength.
 """
 import argparse
 import json
@@ -11,14 +15,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 import pandas as pd
 from scipy import stats
+from scipy.optimize import minimize
 
-from build_dataset import build, design_matrix, H1, H2
-from svycox import svycox, design_df, rcs, icc21, wavg, wquantile, evalue_rare, evalue_common
+from build_dataset import build, load_all, design_matrix
+from svycox import svycox, design_df, rcs, icc21, wavg, wquantile
 
-THRESHOLDS = [1.10, 1.15, 1.20, 1.25, 1.30]
+THRESHOLDS = [1.10, 1.20, 1.30]
 OUTCOMES = {"dead": "all-cause", "cvdeath": "cardiovascular"}
 SEED = 20261207
 NREP = 50
+NBOOT = 1000
 
 
 def fmt(r):
@@ -31,8 +37,10 @@ class Models:
         self.df = design_df(design)
         self.t = stats.t.ppf(0.975, self.df)
 
-    def fit(self, data, expo, event, extra=("weakness",), show=None):
+    def fit(self, data, expo, event, extra=("weakness",), show=None, covariates=None):
         X = design_matrix(data, extra=extra)
+        if covariates is not None:
+            X = X[[c for c in X.columns if c in covariates or c in extra]]
         E = expo if isinstance(expo, pd.DataFrame) else data[[expo]]
         X = pd.concat([E, X], axis=1)
         X = X.loc[:, X.std() > 0]
@@ -47,6 +55,21 @@ class Models:
                       2 * stats.t.sf(abs(beta[i] / se), self.df))
         return out, beta, cov, cols
 
+    def wald(self, beta, cov, cols, names, skip_first=False):
+        ix = [cols.index(c) for c in names][1 if skip_first else 0:]
+        b, V = beta[ix], cov[np.ix_(ix, ix)]
+        return float(stats.f.sf(b @ np.linalg.solve(V, b) / len(b), len(b), self.df))
+
+
+def add_exposures(d):
+    d = d.copy()
+    d["la10"] = np.abs(np.log(d.right) - np.log(d.left)) / 0.1          # |log(R/L)| per 0.1
+    lmean = (np.log(d.right) + np.log(d.left)) / 2
+    d["lm10"] = (lmean - lmean.mean()) / 0.1                              # mean log strength per 0.1
+    d["lw10"] = (np.log(d.weak) - np.log(d.weak).mean()) / 0.1            # weaker hand
+    d["ls10"] = (np.log(d.strong) - np.log(d.strong).mean()) / 0.1        # stronger hand
+    return d
+
 
 def table1(cc):
     cat = pd.cut(cc.ratio, [0, 1.10, 1.20, 1.30, np.inf], labels=["<=1.10", "1.10-1.20", "1.20-1.30", ">1.30"])
@@ -60,117 +83,156 @@ def table1(cc):
             "bmi": wavg(s.BMXBMI, w), "current_smoker_pct": 100 * wavg(s.smk == "current", w),
             "leisure_activity_pct": 100 * wavg(s.pa, w), "diabetes_pct": 100 * wavg(s.dm, w),
             "cvd_pct": 100 * wavg(s.cvd_hx, w), "cancer_pct": 100 * wavg(s.cancer, w),
-            "max_grip_kg": wavg(s.gmax, w), "weakness_pct": 100 * wavg(s.weakness, w),
-            "ratio_mean": wavg(s.ratio, w), "deaths": int(s.dead.sum()), "cvd_deaths": int(s.cvdeath.sum())}
+            "stronger_hand_kg": wavg(s.strong, w), "weaker_hand_kg": wavg(s.weak, w),
+            "weakness_pct": 100 * wavg(s.weakness, w), "ratio_mean": wavg(s.ratio, w),
+            "deaths": int(s.dead.sum()), "cvd_deaths": int(s.cvdeath.sum())}
     return pd.DataFrame(rows)
 
 
-def measurement_error(c6):
+def trial_arrays(c6):
     startR = (c6.MGATHAND == 1).to_numpy()
     R = np.column_stack([np.where(startR, c6[f"MGXH1T{t}"], c6[f"MGXH2T{t}"]) for t in [1, 2, 3]])
     L = np.column_stack([np.where(startR, c6[f"MGXH2T{t}"], c6[f"MGXH1T{t}"]) for t in [1, 2, 3]])
-    w = c6.W.to_numpy()
-    res = {}
-    for lab, Y in [("right_kg", R), ("left_kg", L)]:
-        icc, sem, *_ = icc21(Y)
-        res[f"icc_{lab}"], res[f"sem_{lab}"] = icc, sem
+    return R, L, c6.W.to_numpy()
+
+
+def reliability(R, L, w):
     lr, ll = np.log(R), np.log(L)
-    for lab, Y in [("right", lr), ("left", ll)]:
-        res[f"within_error_pct_{lab}"] = 100 * (np.exp(icc21(Y)[1]) - 1)
-    sig = icc21(np.vstack([lr, ll]))[1]                     # per-hand within-person SD (log), person-hand rows
     S = lr - ll
-    icc_s, sem_s, MSR, MSE, MSC = icc21(S)
-    res["icc_signed_log_ratio"] = icc_s
-    res["icc_mean_of_3"] = (MSR - MSE) / (MSR + (MSC - MSE) / len(S))
     F = np.maximum(R, L) / np.minimum(R, L)
-    res["icc_trial_ratio"], res["sem_trial_ratio"] = icc21(F)[:2]
+
+    def once(idx):
+        o = {}
+        o["icc_right_kg"], o["sem_right_kg"] = icc21(R[idx])[:2]
+        o["icc_left_kg"], o["sem_left_kg"] = icc21(L[idx])[:2]
+        o["icc_trial_ratio"], o["sem_trial_ratio"] = icc21(F[idx])[:2]
+        i, s, MSR, MSE, MSC = icc21(S[idx])
+        o["icc_signed_log_ratio"], o["sem_signed_log_ratio"] = i, s
+        o["icc_mean_of_3_signed_log_ratio"] = (MSR - MSE) / (MSR + (MSC - MSE) / len(idx))
+        sig = icc21(np.vstack([lr[idx], ll[idx]]))[1]
+        o["sigma_hand_log"] = sig
+        o["error_correlation_between_hands"] = max(sig ** 2 - (s / np.sqrt(2)) ** 2, 0) / sig ** 2
+        return o
+
+    n = len(w)
+    est = once(np.arange(n))
+    rng = np.random.default_rng(SEED)
+    boots = pd.DataFrame([once(rng.integers(0, n, n)) for _ in range(NBOOT)])
+    res = {k: [float(v), float(np.percentile(boots[k], 2.5)), float(np.percentile(boots[k], 97.5))] for k, v in est.items()}
+    # the raw ratio is heavy-tailed: ICC without the participants in the top 1% of their largest trial ratio
+    keep = F.max(1) <= np.quantile(F.max(1), 0.99)
+    Fk, nk = F[keep], int(keep.sum())
+    bk = [icc21(Fk[rng.integers(0, nk, nk)])[0] for _ in range(NBOOT)]
+    res["icc_trial_ratio_without_top1pct"] = [float(icc21(Fk)[0]), float(np.percentile(bk, 2.5)), float(np.percentile(bk, 97.5))]
+    res["n_removed_top1pct_trial_ratio"] = int((~keep).sum())
+    for side, Y in [("right", lr), ("left", ll)]:
+        res[f"within_error_pct_{side}"] = float(100 * (np.exp(icc21(Y)[1]) - 1))
     res["mean_grip_by_trial"] = [wavg((R[:, t] + L[:, t]) / 2, w) for t in range(3)]
     res["mean_ratio_by_trial"] = [wavg(F[:, t], w) for t in range(3)]
     for th in [1.10, 1.20]:
         cls = F > th
-        res[f"pct_classified_differently_{th:.2f}"] = 100 * wavg(~(cls.all(1) | (~cls).all(1)), w)
-    sig_u = sem_s / np.sqrt(2)
-    sig_c = np.sqrt(max(sig ** 2 - sig_u ** 2, 0))
-    res["sigma_hand"], res["sigma_independent"], res["sigma_shared"] = sig, sig_u, sig_c
-    res["error_correlation_between_hands"] = sig_c ** 2 / sig ** 2
-    return res, lr, ll, w, sig, sem_s, sig_u, sig_c
+        # share of participants not classified the same way in all three trials
+        res[f"pct_discordant_across_trials_{th:.2f}"] = 100 * wavg(~(cls.all(1) | (~cls).all(1)), w)
+    return res, est
 
 
-def simulations(cc, lr, ll, w, sig, sem_s, sig_u, sig_c):
-    n = len(w)
+def simulations(cc, R, L, w, est):
+    lr, ll = np.log(R), np.log(L)
     a = (lr.sum(1) + ll.sum(1)) / 6
-    m = (lr - ll).mean(1)
-    observed = {th: 100 * wavg(cc.ratio > th, cc.W) for th in THRESHOLDS}
+    sig = est["sigma_hand_log"]
+    sig_u = est["sem_signed_log_ratio"] / np.sqrt(2)
+    sig_c = np.sqrt(max(sig ** 2 - sig_u ** 2, 0))
+    mu = wquantile((lr - ll).mean(1), .5, w)
+    observed = {th: wavg(cc.ratio > th, cc.W) for th in THRESHOLDS}
+    n = len(w)
     out = []
 
-    def draw_errors(rng, corr):
+    def errors(rng, mult, corr):
         if corr:
-            c = rng.normal(0, sig_c, (n, 3))
-            return c + rng.normal(0, sig_u, (n, 3)), c + rng.normal(0, sig_u, (n, 3))
-        return rng.normal(0, sig, (n, 3)), rng.normal(0, sig, (n, 3))
+            c = rng.normal(0, sig_c * mult, (n, 3))
+            return c + rng.normal(0, sig_u * mult, (n, 3)), c + rng.normal(0, sig_u * mult, (n, 3))
+        return rng.normal(0, sig * mult, (n, 3)), rng.normal(0, sig * mult, (n, 3))
 
-    # 1. no true asymmetry
+    # 1. no latent difference between hands
     for corr in [False, True]:
         rng = np.random.default_rng(SEED + int(corr))
-        ratios = []
-        for _ in range(NREP):
-            eR, eL = draw_errors(rng, corr)
-            ratios.append(np.exp(np.abs((a[:, None] + eR).max(1) - (a[:, None] + eL).max(1))))
+        ratios = [np.exp(np.abs((a[:, None] + eR).max(1) - (a[:, None] + eL).max(1)))
+                  for eR, eL in (errors(rng, 1.0, corr) for _ in range(NREP))]
         allr, ww = np.concatenate(ratios), np.tile(w, NREP)
+        row = {"model": "no latent difference", "latent": "none", "error": "correlated" if corr else "independent"}
         for th in THRESHOLDS:
-            out.append({"model": "no true asymmetry", "correlated_errors": corr, "threshold": th,
-                        "simulated_prevalence_pct": 100 * wavg(allr > th, ww), "observed_prevalence_pct": observed[th]})
-        out.append({"model": "no true asymmetry", "correlated_errors": corr, "threshold": "p95/p99",
-                    "simulated_prevalence_pct": f"{wquantile(allr, .95, ww):.3f}/{wquantile(allr, .99, ww):.3f}"})
+            row[f"sim_prev_{th:.2f}"] = 100 * wavg(allr > th, ww)
+            row[f"obs_prev_{th:.2f}"] = 100 * observed[th]
+        row["p95_ratio"], row["p99_ratio"] = wquantile(allr, .95, ww), wquantile(allr, .99, ww)
+        out.append(row)
 
-    # 2. true asymmetry drawn from a normal model of the signed difference
-    mu_c = wavg(m, w)
-    vm_c = wavg((m - mu_c) ** 2, w)
-    med = wquantile(m, .5, w)
-    mad = wquantile(np.abs(m - med), .5, w) * 1.4826
-    for spread, mu, vm in [("robust (MAD)", med, mad ** 2), ("classical (SD)", mu_c, vm_c)]:
-        tau2 = vm - sem_s ** 2 / 3
-        lam = tau2 / vm
-        rng = np.random.default_rng(SEED + 10 + (spread[0] == "c"))
+    # 2. latent differences: scale calibrated so that simulated prevalence at 1.10 equals the observed one
+    def latent(rng, fam, scale):
+        z = {"normal": lambda: rng.standard_normal(n),
+             "t (4 df)": lambda: rng.standard_t(4, n) / np.sqrt(2),
+             "Laplace": lambda: rng.laplace(0, 1 / np.sqrt(2), n)}[fam]()
+        return mu + scale * z
+
+    def run(fam, scale, mult, corr, reps, seed):
+        rng = np.random.default_rng(seed)
         acc = {th: [] for th in THRESHOLDS}
-        for _ in range(NREP):
-            d = rng.normal(mu + lam * (m - mu), np.sqrt(lam * sem_s ** 2 / 3))
-            eR, eL = draw_errors(rng, True)
-            ratio = np.exp(np.abs((a[:, None] + d[:, None] / 2 + eR).max(1) - (a[:, None] - d[:, None] / 2 + eL).max(1)))
+        for _ in range(reps):
+            dl = latent(rng, fam, scale)
+            eR, eL = errors(rng, mult, corr)
+            ratio = np.exp(np.abs((dl[:, None] / 2 + eR).max(1) - (-dl[:, None] / 2 + eL).max(1)))
             for th in THRESHOLDS:
-                pos, true = ratio > th, np.exp(np.abs(d)) > th
-                acc[th].append([wavg(pos, w), wavg(true, w), wavg(pos[true], w[true]),
-                                wavg(~pos[~true], w[~true]), wavg(true[pos], w[pos])])
-        for th in THRESHOLDS:
-            v = 100 * np.mean(acc[th], axis=0)
-            out.append({"model": f"true asymmetry, {spread}", "correlated_errors": True, "threshold": th,
-                        "simulated_prevalence_pct": v[0], "observed_prevalence_pct": observed[th],
-                        "true_prevalence_pct": v[1], "sensitivity_pct": v[2], "specificity_pct": v[3], "ppv_pct": v[4]})
+                pos, tru = ratio > th, np.exp(np.abs(dl)) > th
+                sw = lambda x, m: wavg(x, w[m]) if w[m].sum() > 0 else np.nan
+                acc[th].append([wavg(pos, w), wavg(tru, w), sw(pos[tru], tru), sw(~pos[~tru], ~tru), sw(tru[pos], pos)])
+        return {th: np.array(v) for th, v in acc.items()}
+
+    k = 0
+    for fam in ["Laplace", "t (4 df)", "normal"]:
+        for mult, corr, lab in [(1.0, True, "observed, correlated"), (1.0, False, "observed, independent"),
+                                (0.8, True, "observed x0.8, correlated"), (1.2, True, "observed x1.2, correlated")]:
+            k += 1
+            lo, hi = 0.01, 0.30
+            for _ in range(25):
+                mid = (lo + hi) / 2
+                p = np.nanmean(run(fam, mid, mult, corr, 5, SEED + 100 + k)[1.10][:, 0])
+                lo, hi = (mid, hi) if p < observed[1.10] else (lo, mid)
+            scale = (lo + hi) / 2
+            r = run(fam, scale, mult, corr, NREP, SEED + 200 + k)
+            row = {"model": "latent difference", "latent": fam, "error": lab, "latent_scale": scale}
+            for th in THRESHOLDS:
+                m_ = np.nanmean(r[th], 0)
+                mcse = np.nanstd(r[th], 0, ddof=1) / np.sqrt(NREP)
+                row.update({f"sim_prev_{th:.2f}": 100 * m_[0], f"obs_prev_{th:.2f}": 100 * observed[th],
+                            f"latent_prev_{th:.2f}": 100 * m_[1], f"sensitivity_{th:.2f}": 100 * m_[2],
+                            f"specificity_{th:.2f}": 100 * m_[3], f"ppv_{th:.2f}": 100 * m_[4],
+                            f"ppv_mcse_{th:.2f}": 100 * mcse[4]})
+            out.append(row)
     return pd.DataFrame(out)
 
 
 def main(data_dir, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     design, cc, c6, flow = build(data_dir)
+    cc, c6 = add_exposures(cc), add_exposures(c6)
     M = Models(design)
-    summary = {"flow": flow, "degrees_of_freedom": M.df}
-    q99 = float(cc.ratio.quantile(.99))
-    cc["r10"] = (cc.ratio - 1) / 0.10
-    cc["rw"] = (cc.ratio.clip(upper=q99) - 1) / 0.10
-    c6["rw"] = (c6.ratio.clip(upper=q99) - 1) / 0.10
-    summary["ratio_p99"], summary["ratio_max"] = q99, float(cc.ratio.max())
-    summary["deaths"], summary["cvd_deaths"] = int(cc.dead.sum()), int(cc.cvdeath.sum())
-    summary["median_followup_months"] = float(cc.time.median())
-    summary["followup_iqr"] = [float(cc.time.quantile(.25)), float(cc.time.quantile(.75))]
-    summary["person_years"] = float(cc.time.sum() / 12)
-    summary["pct_seated"] = 100 * wavg(cc.seated, cc.W)
+    S = {"flow": flow, "degrees_of_freedom": M.df}
+    S["deaths"], S["cvd_deaths"] = int(cc.dead.sum()), int(cc.cvdeath.sum())
+    S["median_followup_months"] = float(cc.time.median())
+    S["followup_iqr"] = [float(cc.time.quantile(.25)), float(cc.time.quantile(.75))]
+    S["person_years"] = float(cc.time.sum() / 12)
+    S["pct_seated"] = 100 * wavg(cc.seated, cc.W)
+    S["n_income_missing_category"] = int((cc.pir == "miss").sum())
+    S["ratio_max"] = float(cc.ratio.max())
+    S["ratio_p99"], S["ratio_p995"] = float(cc.ratio.quantile(.99)), float(cc.ratio.quantile(.995))
 
     table1(cc).to_csv(os.path.join(out_dir, "table1_characteristics.csv"))
 
-    me, lr, ll, w, sig, sem_s, sig_u, sig_c = measurement_error(c6)
-    summary["measurement_error"] = me
-    simulations(cc, lr, ll, w, sig, sem_s, sig_u, sig_c).to_csv(os.path.join(out_dir, "simulations.csv"), index=False)
+    R, L, w = trial_arrays(c6)
+    rel, est = reliability(R, L, w)
+    S["reliability"] = rel
+    simulations(cc, R, L, w, est).to_csv(os.path.join(out_dir, "simulations.csv"), index=False)
 
+    # ---- Table 2: main models
     rows = []
     asym = (cc.ratio > 1.10).astype(int)
     E4 = pd.DataFrame({"asymmetry_only": ((asym == 1) & (cc.weakness == 0)).astype(int),
@@ -179,41 +241,55 @@ def main(data_dir, out_dir):
     cats = pd.DataFrame({"1.10-1.20": ((cc.ratio > 1.10) & (cc.ratio <= 1.20)).astype(int),
                          "1.20-1.30": ((cc.ratio > 1.20) & (cc.ratio <= 1.30)).astype(int),
                          ">1.30": (cc.ratio > 1.30).astype(int)}, index=cc.index)
+    cc["r10"] = (cc.ratio - 1) / 0.10
     for ev, name in OUTCOMES.items():
         for k, v in M.fit(cc, E4, ev, extra=())[0].items():
-            rows.append(["four-group", k, name, *v])
-        rows.append(["continuous", "per 0.10, full range", name, *M.fit(cc, "r10", ev)[0]["r10"]])
-        rows.append(["continuous", "per 0.10, limited at p99", name, *M.fit(cc, "rw", ev)[0]["rw"]])
+            rows.append(["four-group (Kong and Wang)", k, name, "covariates", *v])
+        for adj, extra, ex in [("covariates + weakness", ("weakness",), ["la10"]),
+                               ("covariates + mean log strength", (), ["la10", "lm10"]),
+                               ("covariates + mean log strength + weakness", ("weakness",), ["la10", "lm10"]),
+                               ("covariates + weaker-hand log strength", (), ["la10", "lw10"]),
+                               ("covariates + stronger-hand log strength", (), ["la10", "ls10"])]:
+            o = M.fit(cc, cc[ex], ev, extra=extra)[0]
+            for c in ex:
+                rows.append(["|log(R/L)| per 0.1", c, name, adj, *o[c]])
+        rows.append(["raw ratio per 0.10 (comparison)", "r10", name, "covariates + weakness", *M.fit(cc, "r10", ev)[0]["r10"]])
         for th in THRESHOLDS:
-            d = cc.copy(); d["a"] = (d.ratio > th).astype(int)
-            rows.append(["threshold", f">{th:.2f}", name, *M.fit(d, "a", ev)[0]["a"]])
-        for k, v in M.fit(cc, cats, ev)[0].items():
-            rows.append(["category", k, name, *v])
-    t2 = pd.DataFrame(rows, columns=["analysis", "exposure", "outcome", "hr", "lo", "hi", "p"])
-    t2.to_csv(os.path.join(out_dir, "table2_hazard_ratios.csv"), index=False)
+            a = (cc.ratio > th).astype(int).rename("a").to_frame()
+            rows.append(["threshold", f">{th:.2f}", name, "covariates + weakness", *M.fit(cc, a, ev)[0]["a"]])
+            rows.append(["threshold", f">{th:.2f}", name, "covariates + mean log strength",
+                         *M.fit(cc, pd.concat([a, cc[["lm10"]]], axis=1), ev, extra=(), show=["a"])[0]["a"]])
+        o1 = M.fit(cc, cats, ev)[0]
+        o2 = M.fit(cc, pd.concat([cats, cc[["lm10"]]], axis=1), ev, extra=(), show=list(cats.columns))[0]
+        for k in cats:
+            rows.append(["category", k, name, "covariates + weakness", *o1[k]])
+            rows.append(["category", k, name, "covariates + mean log strength", *o2[k]])
+    pd.DataFrame(rows, columns=["analysis", "term", "outcome", "adjustment", "hr", "lo", "hi", "p"]).to_csv(
+        os.path.join(out_dir, "table2_hazard_ratios.csv"), index=False)
 
-    # splines
-    knots = np.quantile(cc.ratio, [.05, .35, .65, .95])
-    grid = np.round(np.arange(1.00, 1.501, 0.01), 2)
-    curves, spl = [], {"knots": knots.tolist(), "reference_ratio": 1.05}
+    # ---- splines of |log(R/L)| (Figure 1)
+    knots = np.quantile(cc.la10 * 0.1, [.05, .35, .65, .95])
+    grid_ratio = np.round(np.arange(1.00, 1.601, 0.01), 2)
+    gl = np.log(grid_ratio)
+    curves, spl = [], {"knots_log": knots.tolist(), "knots_ratio": np.exp(knots).tolist(), "reference_ratio": 1.05}
+    B = rcs(cc.la10.to_numpy() * 0.1, knots)
+    E = pd.DataFrame(B, columns=[f"s{i}" for i in range(B.shape[1])], index=cc.index)
     for ev, name in OUTCOMES.items():
-        B = rcs(cc.ratio.to_numpy(), knots)
-        E = pd.DataFrame(B, columns=[f"s{i}" for i in range(B.shape[1])], index=cc.index)
-        _, beta, cov, cols = M.fit(cc, E, ev)
-        ix = [cols.index(c) for c in E.columns]
-        bb, V = beta[ix], cov[np.ix_(ix, ix)]
-        k = len(bb)
-        spl[f"p_overall_{name}"] = float(stats.f.sf(bb @ np.linalg.solve(V, bb) / k, k, M.df))
-        spl[f"p_nonlinear_{name}"] = float(stats.f.sf(bb[1:] @ np.linalg.solve(V[1:, 1:], bb[1:]) / (k - 1), k - 1, M.df))
-        G = rcs(grid, knots) - rcs(np.array([1.05]), knots)
-        lp = G @ bb
-        se = np.sqrt(np.einsum("ij,jk,ik->i", G, V, G))
-        curves.append(pd.DataFrame({"outcome": name, "ratio": grid, "hr": np.exp(lp),
-                                    "lo": np.exp(lp - M.t * se), "hi": np.exp(lp + M.t * se)}))
+        for lab, X, extra in [("weakness", E, ("weakness",)), ("mean strength", pd.concat([E, cc[["lm10"]]], axis=1), ())]:
+            _, beta, cov, cols = M.fit(cc, X, ev, extra=extra, show=list(E.columns))
+            spl[f"p_overall_{name}_{lab}"] = M.wald(beta, cov, cols, list(E.columns))
+            spl[f"p_nonlinear_{name}_{lab}"] = M.wald(beta, cov, cols, list(E.columns), skip_first=True)
+            ix = [cols.index(c) for c in E.columns]
+            G = rcs(gl, knots) - rcs(np.array([np.log(1.05)]), knots)
+            lp = G @ beta[ix]
+            se = np.sqrt(np.einsum("ij,jk,ik->i", G, cov[np.ix_(ix, ix)], G))
+            curves.append(pd.DataFrame({"outcome": name, "adjustment": lab, "ratio": grid_ratio, "hr": np.exp(lp),
+                                        "lo": np.exp(lp - M.t * se), "hi": np.exp(lp + M.t * se)}))
     pd.concat(curves).to_csv(os.path.join(out_dir, "figure1_spline_curves.csv"), index=False)
-    summary["spline"] = spl
+    cc[["ratio", "W"]].to_csv(os.path.join(out_dir, "figure1_ratio_distribution.csv"), index=False)
+    S["spline"] = spl
 
-    # consistency across trials
+    # ---- Table 3: consistency across trials
     for t in [1, 2, 3]:
         c6[f"tr{t}"] = np.maximum(c6[f"MGXH1T{t}"], c6[f"MGXH2T{t}"]) / np.minimum(c6[f"MGXH1T{t}"], c6[f"MGXH2T{t}"])
     rows = []
@@ -223,73 +299,76 @@ def main(data_dir, out_dir):
         grp = np.select([n_as == 0, n_as.isin([1, 2]), n_as == 3], ["none", "inconsistent", "consistent"], "x")
         for ev, name in OUTCOMES.items():
             o1 = M.fit(c6, E, ev)[0]
-            o2 = M.fit(c6, pd.concat([E, c6[["rw"]]], axis=1), ev, show=["inconsistent", "consistent"])[0]
+            o2 = M.fit(c6, pd.concat([E, c6[["la10"]]], axis=1), ev, show=["inconsistent", "consistent"])[0]
             for g in ["none", "inconsistent", "consistent"]:
                 mk = grp == g
                 rows.append({"threshold": th, "group": g, "outcome": name, "n": int(mk.sum()),
                              "weighted_pct": 100 * c6.W[mk].sum() / c6.W.sum(), "mean_ratio": wavg(c6.ratio[mk], c6.W[mk]),
                              "hr": fmt(o1[g]) if g != "none" else "reference",
-                             "hr_adjusted_for_ratio": fmt(o2[g]) if g != "none" else "reference"})
+                             "hr_adjusted_for_log_ratio": fmt(o2[g]) if g != "none" else "reference"})
     pd.DataFrame(rows).to_csv(os.path.join(out_dir, "table3_consistency.csv"), index=False)
 
-    # sensitivity analyses
-    def battery(d, label, extra=("weakness",)):
-        row = {"analysis": label, "n": len(d), "deaths": int(d.dead.sum()), "cvd_deaths": int(d.cvdeath.sum())}
-        for ev, name in OUTCOMES.items():
-            for th in [1.10, 1.20]:
-                d2 = d.copy(); d2["a"] = (d2.ratio > th).astype(int)
-                row[f"{name} >{th:.2f}"] = fmt(M.fit(d2, "a", ev, extra=extra)[0]["a"])
-            row[f"{name} per 0.10"] = fmt(M.fit(d, "rw", ev, extra=extra)[0]["rw"])
-        return row
+    # ---- Table 4: sensitivity analyses for |log(R/L)|
+    p99, p995 = S["ratio_p99"], S["ratio_p995"]
     gz = cc.copy()
-    for s in [0, 1]:
-        mk = gz.female == s
-        mu = wavg(gz.gmax[mk], gz.W[mk]); sd = np.sqrt(wavg((gz.gmax[mk] - mu) ** 2, gz.W[mk]))
-        gz.loc[mk, "gz"] = (gz.gmax[mk] - mu) / sd
+    full = load_all(data_dir)
+    e = full[(full.RIDAGEYR >= 60) & (full.ELIGSTAT == 1) & (full.W > 0)].copy()
+    e["inc"] = e.SEQN.isin(cc.SEQN).astype(int)
+    r, ed, p = e.RIDRETH1, e.DMDEDUC2, e.INDFMPIR
+    X = pd.DataFrame({"c": 1, "age": (e.RIDAGEYR - 70) / 10, "age2": ((e.RIDAGEYR - 70) / 10) ** 2,
+                      "female": (e.RIAGENDR == 2).astype(int), "nhb": (r == 4).astype(int), "hisp": r.isin([1, 2]).astype(int),
+                      "oth": (r == 5).astype(int), "lt": ed.isin([1, 2]).astype(int), "gt": ed.isin([4, 5]).astype(int),
+                      "edmiss": (~ed.isin([1, 2, 3, 4, 5])).astype(int), "plow": (p < 1.3).astype(int),
+                      "phigh": (p > 3.5).astype(int), "pmiss": p.isna().astype(int)}, index=e.index).to_numpy(float)
+    y, ww = e.inc.to_numpy(), (e.W / e.W.mean()).to_numpy()
+    bh = minimize(lambda b: -np.sum(ww * (y * (X @ b) - np.log1p(np.exp(X @ b)))), np.zeros(X.shape[1]), method="BFGS").x
+    e["pinc"] = 1 / (1 + np.exp(-(X @ bh)))
+    dead_e = (e.MORTSTAT == 1).astype(int)
+    S["selection"] = {"eligible_examined": len(e), "excluded": int((e.inc == 0).sum()),
+                      "weighted_age_included": wavg(e.RIDAGEYR[e.inc == 1], e.W[e.inc == 1]),
+                      "weighted_age_excluded": wavg(e.RIDAGEYR[e.inc == 0], e.W[e.inc == 0]),
+                      "weighted_mortality_included_pct": 100 * wavg(dead_e[e.inc == 1], e.W[e.inc == 1]),
+                      "weighted_mortality_excluded_pct": 100 * wavg(dead_e[e.inc == 0], e.W[e.inc == 0])}
+    ipw = cc.merge(e[["SEQN", "pinc"]], on="SEQN", how="left")
+    ipw.index = cc.index
+    ipw["W"] = cc.W / ipw.pinc
+    minimal = ["age", "female", "r_nhb", "r_hisp", "r_oth", "e_lt", "e_gt", "p_low", "p_high", "p_miss", "s_former", "s_current"]
+
+    def battery(data, label, covariates=None):
+        row = {"analysis": label, "n": len(data), "deaths": int(data.dead.sum()), "cvd_deaths": int(data.cvdeath.sum())}
+        for ev, name in OUTCOMES.items():
+            row[f"{name}: + weakness"] = fmt(M.fit(data, "la10", ev, covariates=covariates)[0]["la10"])
+            row[f"{name}: + mean strength"] = fmt(M.fit(data, data[["la10", "lm10"]], ev, extra=(), show=["la10"],
+                                                       covariates=covariates)[0]["la10"])
+        return row
+    ext = cc[cc.ratio > 2]
+    S["ratio_above_2"] = {"n": len(ext), "weaker_hand_median_kg": float(ext.weak.median()),
+                          "others_weaker_hand_median_kg": float(cc[cc.ratio <= 2].weak.median()),
+                          "hand_pain_n": int(ext.handpain.sum()), "stroke_n": int((ext.stroke == 1).sum()),
+                          "deaths": int(ext.dead.sum()), "cvd_deaths": int(ext.cvdeath.sum())}
     sens = [battery(cc, "Main analysis"),
+            battery(cc[cc.ratio <= 2], "Excluding ratio >2"),
+            battery(cc[cc.ratio <= p99], "Excluding top 1% of ratios"),
+            battery(cc[cc.ratio <= p995], "Excluding top 0.5% of ratios"),
             battery(cc[cc.qeffort == 0], "Excluding questionable effort"),
             battery(cc[cc.seated == 0], "Excluding seated testing"),
             battery(cc[(cc.handpain == 0) & (cc.handsurg == 0)], "Excluding hand pain or hand surgery"),
             battery(cc[cc.stroke != 1], "Excluding previous stroke"),
-            battery(cc[cc.arth.notna()], "Additionally adjusted for arthritis", extra=("weakness", "arth")),
-            battery(cc[(cc.qeffort == 0) & (cc.seated == 0) & (cc.handpain == 0) & (cc.handsurg == 0) & (cc.stroke != 1)],
-                    "All exclusions combined"),
             battery(cc[~((cc.dead == 1) & (cc.time < 24))], "Excluding deaths in the first 24 months"),
-            battery(gz, "Grip strength z-score instead of weakness", extra=("gz",))]
+            battery(cc, "Minimal adjustment set", covariates=minimal),
+            battery(ipw, "Inverse probability of inclusion weights")]
     pd.DataFrame(sens).to_csv(os.path.join(out_dir, "table4_sensitivity.csv"), index=False)
 
-    # direction of asymmetry (dominant vs non-dominant hand stronger)
-    g = cc[cc.MGD130.isin([1, 2])].copy()
-    dom = {"n_handedness_known": len(g)}
-    for th in [1.10, 1.20]:
-        asy = g.ratio > th
-        domstr = g.domg >= g.ndomg
-        E = pd.DataFrame({"dominant_stronger": (asy & domstr).astype(int), "nondominant_stronger": (asy & ~domstr).astype(int)}, index=g.index)
-        dom[f"{th:.2f}_n"] = E.sum().astype(int).to_dict()
-        dom[f"{th:.2f}_pct_nondominant_among_asymmetric"] = 100 * wavg(E.nondominant_stronger[asy], g.W[asy])
-        for ev, name in OUTCOMES.items():
-            dom[f"{th:.2f}_{name}"] = {k: fmt(v) for k, v in M.fit(g, E, ev)[0].items()}
-    summary["dominance"] = dom
-
-    cat = t2[(t2.analysis == "category") & (t2.exposure == ">1.30")].set_index("outcome")
-    summary["e_values_ratio_above_1.30"] = {
-        "all-cause": [evalue_common(cat.loc["all-cause", "hr"]), evalue_common(cat.loc["all-cause", "lo"])],
-        "cardiovascular": [evalue_rare(cat.loc["cardiovascular", "hr"]), evalue_rare(cat.loc["cardiovascular", "lo"])]}
-
-    # file for the R validation script (full design, domain indicator)
+    # file for the R validation script
     X = design_matrix(cc, extra=("weakness",))
-    rfile = pd.concat([cc[["SEQN", "time", "dead", "cvdeath", "ratio"]], X], axis=1)
-    rfile["a110"] = (cc.ratio > 1.10).astype(int)
-    rfile["a120"] = (cc.ratio > 1.20).astype(int)
-    rfile["r10"] = cc.r10
-    rfile["rw"] = cc.rw
+    rfile = pd.concat([cc[["SEQN", "time", "dead", "cvdeath", "la10", "lm10"]], X], axis=1)
     fr = design.merge(rfile, on="SEQN", how="left")
     fr["dom"] = fr.time.notna().astype(int)
     fr.to_csv(os.path.join(out_dir, "analysis_data_for_R.csv"), index=False)
 
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=2, default=float)
-    print(json.dumps(summary, indent=2, default=float))
+        json.dump(S, f, indent=2, default=float)
+    print(json.dumps(S, indent=2, default=float))
 
 
 if __name__ == "__main__":
